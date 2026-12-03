@@ -86,8 +86,9 @@ pub fn extrude_faces(
     Ok(out)
 }
 
-/// Inset each selected face toward its centroid by `amount` (metric distance clamped safely),
-/// optionally offsetting the inner face along its normal by `depth`.
+/// Inset each selected face by offsetting every edge inward by exactly `amount`
+/// (metric polygon offset in the face plane), optionally offsetting the inner
+/// face along its normal by `depth`. Errors when `amount` cannot fit the face.
 pub fn inset_faces(
     mesh: &PolyMesh,
     sel: &FaceSelector,
@@ -111,22 +112,134 @@ pub fn inset_faces(
         let c = mesh.face_centroid(fi);
         let nrm = mesh.face_normal(fi);
         let n = f.verts.len();
-        // Compute max safe inset fraction from min centroid-to-vertex distance
-        let min_r = f
+        // Fork fix (upstream issue #25): the old code moved each vertex toward
+        // the centroid by a fraction clamped to 0.02..=0.92, so the border was
+        // neither `amount` wide nor uniform (0.29 on the short ends of a 4x1
+        // face, 0.073 on the long sides, for amount=0.3). Now each edge is
+        // offset inward by exactly `amount` in the face plane (a true polygon
+        // offset, like Blender/CAD inset) and inner vertices are the
+        // intersections of adjacent offset edge lines. An amount that cannot
+        // fit fails loudly instead of being silently clamped.
+        if !amount.is_finite() || amount <= 0.0 {
+            return Err(format!("inset: amount must be a positive distance (got {amount})"));
+        }
+        if !depth.is_finite() {
+            return Err(format!("inset: depth must be finite (got {depth})"));
+        }
+        // Face-plane 2D basis (u along first edge, w = nrm x u)
+        let p0 = mesh.verts[f.verts[0]];
+        let mut u = mesh.verts[f.verts[1]] - p0;
+        if u.len_sq() < 1e-18 {
+            return Err("inset: degenerate face (zero-length first edge)".into());
+        }
+        u = u.normalized();
+        let w = nrm.cross(u).normalized();
+        let pts2: Vec<(f64, f64)> = f
             .verts
             .iter()
-            .map(|&vi| (mesh.verts[vi] - c).len())
-            .fold(f64::INFINITY, f64::min);
-        let frac = if min_r > 1e-6 {
-            (amount / min_r).clamp(0.02, 0.92)
-        } else {
-            0.2
+            .map(|&vi| {
+                let d = mesh.verts[vi] - c;
+                (d.dot(u), d.dot(w))
+            })
+            .collect();
+        // Signed area decides which side is "inward" in 2D
+        let mut area2 = 0.0;
+        for i in 0..n {
+            let (x1, y1) = pts2[i];
+            let (x2, y2) = pts2[(i + 1) % n];
+            area2 += x1 * y2 - x2 * y1;
+        }
+        if area2.abs() < 1e-18 {
+            return Err("inset: degenerate face (zero area)".into());
+        }
+        let sgn = if area2 > 0.0 { 1.0 } else { -1.0 };
+        // Per-edge unit direction + inward unit normal (2D)
+        let mut e_dir: Vec<(f64, f64)> = Vec::with_capacity(n);
+        let mut e_in: Vec<(f64, f64)> = Vec::with_capacity(n);
+        for i in 0..n {
+            let (x1, y1) = pts2[i];
+            let (x2, y2) = pts2[(i + 1) % n];
+            let (ex, ey) = (x2 - x1, y2 - y1);
+            let el = (ex * ex + ey * ey).sqrt();
+            if el < 1e-12 {
+                return Err("inset: degenerate face (zero-length edge)".into());
+            }
+            let (ex, ey) = (ex / el, ey / el);
+            e_dir.push((ex, ey));
+            e_in.push((-ey * sgn, ex * sgn));
+        }
+        // Inner vertex i = intersection of offset lines of edges i-1 and i
+        let mut inner2: Vec<(f64, f64)> = Vec::with_capacity(n);
+        for i in 0..n {
+            let ip = (i + n - 1) % n;
+            // Offset line points: vertex + inward * amount
+            let a1 = (
+                pts2[ip].0 + e_in[ip].0 * amount,
+                pts2[ip].1 + e_in[ip].1 * amount,
+            );
+            let a2 = (
+                pts2[i].0 + e_in[i].0 * amount,
+                pts2[i].1 + e_in[i].1 * amount,
+            );
+            let (d1x, d1y) = e_dir[ip];
+            let (d2x, d2y) = e_dir[i];
+            let denom = d1x * d2y - d1y * d2x;
+            let v = if denom.abs() < 1e-12 {
+                // Parallel adjacent edges: slide along the shared inward normal
+                (
+                    pts2[i].0 + e_in[i].0 * amount,
+                    pts2[i].1 + e_in[i].1 * amount,
+                )
+            } else {
+                let t = ((a2.0 - a1.0) * d2y - (a2.1 - a1.1) * d2x) / denom;
+                (a1.0 + t * d1x, a1.1 + t * d1y)
+            };
+            inner2.push(v);
+        }
+        // Validation: inner polygon must keep orientation, keep positive area,
+        // and every inner vertex must lie inside the original face polygon.
+        let mut inner_area2 = 0.0;
+        for i in 0..n {
+            let (x1, y1) = inner2[i];
+            let (x2, y2) = inner2[(i + 1) % n];
+            inner_area2 += x1 * y2 - x2 * y1;
+        }
+        let point_in_poly = |px: f64, py: f64| -> bool {
+            let mut inside = false;
+            for i in 0..n {
+                let (x1, y1) = pts2[i];
+                let (x2, y2) = pts2[(i + 1) % n];
+                if (y1 > py) != (y2 > py) {
+                    let xint = x1 + (py - y1) * (x2 - x1) / (y2 - y1);
+                    if px < xint {
+                        inside = !inside;
+                    }
+                }
+            }
+            inside
         };
+        // Each inner edge must still run in its original edge's direction with
+        // positive length. When the offset crosses the face centre, adjacent
+        // miter intersections swap order and the inner edge flips direction —
+        // that is exactly the "amount too large" case, even though the flipped
+        // polygon can still look like a valid smaller polygon on its own.
+        let inner_edges_ok = (0..n).all(|i| {
+            let (x1, y1) = inner2[i];
+            let (x2, y2) = inner2[(i + 1) % n];
+            (x2 - x1) * e_dir[i].0 + (y2 - y1) * e_dir[i].1 > 1e-12
+        });
+        if inner_area2 * sgn <= 1e-12
+            || !inner_edges_ok
+            || inner2.iter().any(|&(px, py)| !point_in_poly(px, py))
+        {
+            return Err(format!(
+                "inset: amount {amount} does not fit this face (offset polygon collapses); use a smaller amount"
+            ));
+        }
 
         let mut inner_verts: SmallVec<[usize; 4]> = SmallVec::with_capacity(n);
-        for &vi in &f.verts {
-            let p = mesh.verts[vi];
-            let np = p.lerp(c, frac) + nrm * depth;
+        for &(x, y) in &inner2 {
+            let np = c + u * x + w * y + nrm * depth;
             inner_verts.push(out.add_vert(np));
         }
         // Rim quads

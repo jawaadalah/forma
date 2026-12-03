@@ -278,6 +278,21 @@ impl Scene {
                     ),
                 });
             }
+            // Fork fix (upstream issue #24): strict mode previously only checked
+            // multi-shell overlap, so a single shell that intersects *itself*
+            // (negative extrude folding walls back through the solid, a tube
+            // sweeping through itself, ...) passed as WT=ok. The BVH detector
+            // already existed in boolean.rs but was never wired into strict
+            // validation for single-shell meshes. Face budget mirrors the
+            // existing precedent in deform.rs (<= 8000 faces).
+            if mesh.faces.len() <= 8_000 && crate::boolean::has_self_intersections(&mesh) {
+                return Err(SceneError::InvariantViolation {
+                    part: name,
+                    reason:
+                        "self-intersecting mesh (triangles cross within a single shell; folded or swept-through geometry is not a valid solid)"
+                            .to_string(),
+                });
+            }
         }
         self.last_modified = Some(name.clone());
         self.parts.insert(name, Arc::new(mesh));

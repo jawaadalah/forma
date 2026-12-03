@@ -204,7 +204,19 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
     let segs = segs.clamp(6, 128);
     // Clean consecutive duplicates and build explicit list starting/ending at r=0 if needed
     let mut pts: Vec<(f64, f64)> = Vec::new();
-    for &(r, z) in profile {
+    for (idx, &(r, z)) in profile.iter().enumerate() {
+        // Fork fix (upstream issue #26): a negative radius was silently clamped
+        // to 0, producing a different solid than the user specified. Reject it.
+        if !r.is_finite() || !z.is_finite() {
+            return Err(format!(
+                "revolve profile point {idx} is not finite (r={r}, z={z})"
+            ));
+        }
+        if r < -1e-9 {
+            return Err(format!(
+                "revolve profile point {idx} has negative radius {r} (radii must be >= 0)"
+            ));
+        }
         let r = r.max(0.0);
         if let Some(&(pr, pz)) = pts.last() {
             if (pr - r).hypot(pz - z) < 1e-9 {
@@ -289,6 +301,25 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
     if points.len() > 256 {
         return Err("tube path exceeds maximum of 256 points".into());
     }
+    // Fork fix (upstream issue #24): consecutive duplicate points and a path
+    // returning to its start used to sweep overlapping caps/joints that passed
+    // strict checks. Dedupe consecutive points; a path whose last point
+    // coincides with its first is a closed loop (no caps), not an open sweep.
+    let mut pts: Vec<Vec3> = Vec::with_capacity(points.len());
+    for &p in points {
+        if pts.last().map_or(true, |l: &Vec3| (*l - p).len_sq() > 1e-18) {
+            pts.push(p);
+        }
+    }
+    let mut closed = closed;
+    if !closed && pts.len() > 2 && (pts[0] - *pts.last().unwrap()).len_sq() <= 1e-18 {
+        pts.pop();
+        closed = true;
+    }
+    if pts.len() < 2 {
+        return Err("tube path collapsed to fewer than 2 distinct points".into());
+    }
+    let points: &[Vec3] = &pts;
     let ring_segs = ring_segs.clamp(6, 64);
     let n = points.len();
     let mut tangents = Vec::with_capacity(n);
@@ -814,6 +845,23 @@ pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<P
             _ => [0; 7],
         }
     };
+
+    // Fork fix (upstream issue #26): characters outside the glyph table were
+    // silently rendered as blank spaces, corrupting the text without any
+    // signal. Reject them by name instead. Whitespace stays legal spacing.
+    let unsupported: Vec<char> = text
+        .chars()
+        .filter(|&ch| !ch.is_whitespace() && glyph(ch).iter().all(|&row| row == 0))
+        .collect();
+    if !unsupported.is_empty() {
+        let mut names: Vec<String> = unsupported.iter().map(|c| format!("'{c}'")).collect();
+        names.sort();
+        names.dedup();
+        return Err(format!(
+            "text3d: unsupported character(s) {} (supported: A-Z, 0-9, '-', '.', '_', ':' and space)",
+            names.join(", ")
+        ));
+    }
 
     let chars: Vec<char> = text.chars().collect();
     let cell = height / 7.0;
