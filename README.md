@@ -1,5 +1,7 @@
 # Forma
 
+> **Fork by [@jawaadalah](https://github.com/jawaadalah)** of [wrong-nebula/forma](https://github.com/wrong-nebula/forma) v0.4.2 (GPL-3.0-or-later, full credit to the upstream author). This fork fixes silent-correctness bugs from upstream issues **#24** (strict mode missed single-shell self-intersection; tube path hygiene), **#25** (`inset()` now a true uniform metric offset — repro wall area 0.5609 → 1.4100), and **#26** (negative `revolve` radii and unsupported `text3d` glyphs are rejected by name instead of silently corrupted). All 24 upstream tests still pass, plus 8 new regression tests (32/32). Details: [FORK_NOTES.md](FORK_NOTES.md).
+
 **A ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D polyhedral modeling engine built for AI agents — CLI, WASM, and MCP server.**
 
 <p align="center">
